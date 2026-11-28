@@ -1,0 +1,593 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32;
+
+namespace TuneUp
+{
+    /// <summary>
+    /// One checklist item: a set of steps that are each safe to run again
+    /// (they do nothing when the change is already in place).
+    /// </summary>
+    public class Tweak
+    {
+        public string Id, Title, Description;
+        public bool NeedsReset;         // takes effect after a soft reset
+        public bool Default = true;
+        public Action<Journal> Apply;
+        public Tweak(string id, string title, string description, bool needsReset, Action<Journal> apply)
+        {
+            Id = id; Title = title; Description = description; NeedsReset = needsReset; Apply = apply;
+        }
+    }
+
+
+    public static class Tweaks
+    {
+        public const string DataDir = @"\Application\TuneUpData";
+        public const string BackupDir = DataDir + @"\Backup";
+        public const string RegFile = @"\Application\TuneUp.reg";   // re-applied by RegMerge at every cold boot
+        const string StartMenu = @"\Windows\Start Menu\Programs";
+
+        public static List<Tweak> All()
+        {
+            List<Tweak> t = new List<Tweak>();
+
+            t.Add(new Tweak("cetls", "CeTls: stop logging, remove debug leftovers",
+                "Turns off CeTls's log (one line per HTTPS connection) and deletes the debugging tools' " +
+                "files: the ROM dumps and logs in \\Application\\CeTls, the TlsProbe, RootTest and SchShadow " +
+                "folders, and their logs on the storage card. The files are debug output and are deleted, " +
+                "not backed up. Reinstalling or updating CeTls turns its log back on.",
+                false, delegate(Journal j)
+                {
+                    j.DeleteValue(@"HKLM\Software\CeTls", "Log");
+                    j.DeleteKey(@"HKLM\Software\CeTls\Shadow");
+                    j.DeleteKey(@"HKLM\Software\CeTls\Spy");
+                    j.DeleteMatching(@"\Application\CeTls", "CeTls-*-0.bin");
+                    j.DeleteFile(@"\Application\CeTls\CeTls-dump.txt");
+                    j.DeleteFile(@"\Application\CeTls\CeTls.log");
+                    j.DeleteFolder(@"\Application\TlsProbe");
+                    j.DeleteFolder(@"\Application\RootTest");
+                    j.DeleteFolder(@"\Application\SchShadow");
+                    j.DeleteFile(@"\Storage Card\CeTlsSpy.log");
+                    j.DeleteFile(@"\Storage Card\SchShadow.log");
+                    j.DeleteFile(@"\Storage Card\TlsProbe.txt");
+                }));
+
+            t.Add(new Tweak("services", "Stop dead Microsoft services",
+                "SQM (Microsoft's usage reporting) and the Windows Live service still load, but the servers " +
+                "they talk to are gone. Also hides the MSN Money, MSN Weather and Windows Live shortcuts.",
+                true, delegate(Journal j)
+                {
+                    j.DisableService(@"HKLM\Services\SqmUpload");
+                    j.DisableService(@"HKLM\Services\Windows Live");
+                    j.HideFile(StartMenu + @"\MSN Money.lnk");
+                    j.HideFile(StartMenu + @"\MSN Weather.lnk");
+                    j.HideFile(StartMenu + @"\Windows Live.lnk");
+                }));
+
+            t.Add(new Tweak("previous", "Previous owner: Micronet installer and Wi-Fi profile",
+                "Stops \\Application\\2577\\Autorun.exe (a broken Route Rider installer that runs at every " +
+                "boot) and Marin.reg (their Wi-Fi profile, restored at every cold boot) by renaming them. " +
+                "airbeam.reg is left alone: it keeps AirBEAM switched off.",
+                false, delegate(Journal j)
+                {
+                    j.Rename(@"\Application\2577", @"\Application\_2577.disabled");
+                    j.Rename(@"\Application\Marin.reg", @"\Application\Marin.reg.disabled");
+                }));
+
+            t.Add(new Tweak("soti", "Previous owner: remove MobiControl Stage",
+                "Uninstalls SOTI's MobiControl Stage agent (device management for their fleet). " +
+                "Undo can't bring it back.",
+                false, delegate(Journal j)
+                {
+                    j.Uninstall("SOTI MobiControl Stage Agent");
+                    j.HideFile(StartMenu + @"\MobiControl Stage.lnk");
+                }));
+
+            t.Add(new Tweak("mgmt", "Previous owner: hide AirBEAM, MSP and Rapid Deployment",
+                "These are part of the OS and already inactive (no server set), so they can't be " +
+                "uninstalled; this hides their Start menu shortcuts.",
+                false, delegate(Journal j)
+                {
+                    j.HideFile(StartMenu + @"\Airbeam Client.lnk");
+                    j.HideFile(StartMenu + @"\MSP Agent.lnk");
+                    j.HideFile(StartMenu + @"\Rapid Deployment Client.lnk");
+                }));
+
+            t.Add(new Tweak("tcp", "Network: 64 KB TCP window",
+                "Raises TcpWindowSize from 32 KB to 64 KB, so downloads from distant servers (App Store, " +
+                "GitHub, Pango) can go up to about twice as fast.",
+                true, delegate(Journal j)
+                {
+                    j.SetDword(@"HKLM\Comm\Tcpip\Parms", "TcpWindowSize", 65535, true);
+                }));
+
+            t.Add(new Tweak("ie", "Internet Explorer: mobile view",
+                "Internet Explorer currently says it's desktop IE 6, so sites send heavy desktop pages or " +
+                "refuse it. Mobile view gets lighter pages. Takes effect the next time IE starts.",
+                false, delegate(Journal j)
+                {
+                    j.SetDword(@"HKCU\Software\Microsoft\Internet Explorer\Main", "User Agent", 0, true);
+                }));
+
+            t.Add(new Tweak("tidy", "Tidy up",
+                "Hides the old Book Scout shortcut (BookScanner) if its program is gone, and deletes " +
+                "ClockSync's old log.",
+                false, delegate(Journal j)
+                {
+                    string lnk = StartMenu + @"\BookScanner.lnk";
+                    if (File.Exists(lnk) && !File.Exists(LinkTarget(lnk))) j.HideFile(lnk);
+                    j.DeleteFile(@"\Application\ClockSync\ClockSync.old.log");
+                }));
+
+            return t;
+        }
+
+        /// <summary>The program a .lnk file points at ("23#"\path\app.exe" args").</summary>
+        public static string LinkTarget(string lnk)
+        {
+            try
+            {
+                string s;
+                using (StreamReader r = new StreamReader(lnk, Encoding.Default)) s = r.ReadToEnd();
+                int hash = s.IndexOf('#');
+                if (hash >= 0) s = s.Substring(hash + 1);
+                s = s.Trim();
+                if (s.StartsWith("\""))
+                {
+                    int end = s.IndexOf('"', 1);
+                    return end > 0 ? s.Substring(1, end - 1) : s.Substring(1);
+                }
+                int sp = s.IndexOf(' ');
+                return sp > 0 ? s.Substring(0, sp) : s;
+            }
+            catch (Exception) { return ""; }
+        }
+    }
+
+    /// <summary>
+    /// Makes the changes and records how to undo each one, newest last, in
+    /// \Application\TuneUpData\undo.txt (tab-separated, escaped like File Server).
+    /// </summary>
+    public class Journal
+    {
+        const string FileName = Tweaks.DataDir + @"\undo.txt";
+        readonly List<string> lines = new List<string>();
+        public readonly List<string> Done = new List<string>();      // what this run changed, for the user
+        public readonly List<string> Problems = new List<string>();
+        public bool RegFileChanged;
+
+        [DllImport("coredll.dll")]
+        static extern int RegFlushKey(IntPtr key);
+
+        [DllImport("coredll.dll")]
+        static extern bool SetFileAttributes(string path, uint attributes);
+
+        // The Compact Framework has no File.SetAttributes: clear read-only etc. so Delete works.
+        static void ClearAttributes(string path)
+        {
+            try { SetFileAttributes(path, 0x80); } catch (Exception) { }   // FILE_ATTRIBUTE_NORMAL
+        }
+
+        public static Journal Load()
+        {
+            Journal j = new Journal();
+            if (File.Exists(FileName))
+                using (StreamReader r = new StreamReader(FileName, Encoding.UTF8))
+                {
+                    string l;
+                    while ((l = r.ReadLine()) != null) if (l.Length > 0) j.lines.Add(l);
+                }
+            return j;
+        }
+
+        public bool Empty { get { return lines.Count == 0; } }
+
+        public void Save()
+        {
+            Directory.CreateDirectory(Tweaks.DataDir);
+            using (StreamWriter w = new StreamWriter(FileName, false, Encoding.UTF8))
+                foreach (string l in lines) w.WriteLine(l);
+            Flush();
+        }
+
+        void Record(params string[] f)
+        {
+            string[] e = new string[f.Length];
+            for (int i = 0; i < f.Length; i++) e[i] = Esc(f[i]);
+            lines.Add(string.Join("\t", e));
+        }
+
+        static void Flush()
+        {
+            try { RegFlushKey(new IntPtr(unchecked((int)0x80000002))); } catch (Exception) { }
+            try { RegFlushKey(new IntPtr(unchecked((int)0x80000001))); } catch (Exception) { }
+        }
+
+        // ---------- registry ----------
+
+        static RegistryKey Open(string path, bool write, bool create)
+        {
+            int bs = path.IndexOf('\\');
+            string root = bs < 0 ? path : path.Substring(0, bs), rest = bs < 0 ? "" : path.Substring(bs + 1);
+            RegistryKey hive = root == "HKLM" ? Registry.LocalMachine : root == "HKCU" ? Registry.CurrentUser : null;
+            if (hive == null) throw new ArgumentException("bad key " + path);
+            if (rest.Length == 0) return hive;
+            return create ? hive.CreateSubKey(rest) : hive.OpenSubKey(rest, write);
+        }
+
+        static string Kind(object v)
+        {
+            if (v is int) return "dword";
+            if (v is string[]) return "multi";
+            if (v is byte[]) return "binary";
+            return "sz";
+        }
+
+        static string Text(object v)
+        {
+            if (v is int) return ((uint)(int)v).ToString();
+            if (v is string[]) return string.Join("\n", (string[])v);
+            if (v is byte[])
+            {
+                StringBuilder sb = new StringBuilder();
+                foreach (byte b in (byte[])v) sb.Append(b.ToString("x2"));
+                return sb.ToString();
+            }
+            return v.ToString();
+        }
+
+        static object Parse(string kind, string text)
+        {
+            if (kind == "dword") return unchecked((int)uint.Parse(text));
+            if (kind == "multi") return text.Length == 0 ? new string[0] : text.Split('\n');
+            if (kind == "binary")
+            {
+                byte[] b = new byte[text.Length / 2];
+                for (int i = 0; i < b.Length; i++)
+                    b[i] = byte.Parse(text.Substring(i * 2, 2), System.Globalization.NumberStyles.HexNumber);
+                return b;
+            }
+            return text;
+        }
+
+        /// <summary>Remember a value's current state (or that it's absent) so undo can put it back.</summary>
+        void RecordValue(string key, string name)
+        {
+            object old = null;
+            using (RegistryKey k = Open(key, false, false))
+                if (k != null) old = k.GetValue(name);
+            if (old == null) Record("regval", key, name, "absent", "");
+            else Record("regval", key, name, Kind(old), Text(old));
+        }
+
+        public void SetDword(string key, string name, int value, bool persist)
+        {
+            try
+            {
+                using (RegistryKey k = Open(key, false, false))
+                {
+                    object cur = k == null ? null : k.GetValue(name);
+                    if (cur is int && (int)cur == value) { if (persist) PersistDword(key, name, value); return; }
+                }
+                RecordValue(key, name);
+                using (RegistryKey k = Open(key, true, true)) k.SetValue(name, value);
+                Done.Add("Set " + key + "\\" + name + " = " + (uint)value);
+                if (persist) PersistDword(key, name, value);
+            }
+            catch (Exception ex) { Problems.Add(key + "\\" + name + ": " + Err(ex)); }
+        }
+
+        public void DeleteValue(string key, string name)
+        {
+            try
+            {
+                using (RegistryKey k = Open(key, false, false))
+                    if (k == null || k.GetValue(name) == null) return;
+                RecordValue(key, name);
+                using (RegistryKey k = Open(key, true, false)) k.DeleteValue(name, false);
+                Done.Add("Removed " + key + "\\" + name);
+            }
+            catch (Exception ex) { Problems.Add(key + "\\" + name + ": " + Err(ex)); }
+        }
+
+        public void DeleteKey(string key)
+        {
+            try
+            {
+                using (RegistryKey k = Open(key, false, false)) if (k == null) return;
+                RecordTree(key);
+                int bs = key.LastIndexOf('\\');
+                using (RegistryKey parent = Open(key.Substring(0, bs), true, false))
+                    parent.DeleteSubKeyTree(key.Substring(bs + 1));
+                Done.Add("Removed key " + key);
+            }
+            catch (Exception ex) { Problems.Add(key + ": " + Err(ex)); }
+        }
+
+        void RecordTree(string key)
+        {
+            Record("regkey", key);
+            using (RegistryKey k = Open(key, false, false))
+            {
+                foreach (string n in k.GetValueNames())
+                {
+                    object v = k.GetValue(n);
+                    if (v != null) Record("regset", key, n, Kind(v), Text(v));
+                }
+                foreach (string sub in k.GetSubKeyNames()) RecordTree(key + "\\" + sub);
+            }
+        }
+
+        /// <summary>Point a services.exe service at a DLL that doesn't exist, so it no longer loads.</summary>
+        public void DisableService(string key)
+        {
+            try
+            {
+                string name = null, dll = null;
+                using (RegistryKey k = Open(key, false, false))
+                {
+                    if (k == null) return;
+                    foreach (string n in new string[] { "Dll", "DLL" })
+                        if (k.GetValue(n) is string) { name = n; dll = (string)k.GetValue(n); break; }
+                }
+                if (dll == null) return;
+                string off = dll.StartsWith("TuneUp-off-") ? dll : "TuneUp-off-" + dll;
+                if (dll != off)
+                {
+                    RecordValue(key, name);
+                    using (RegistryKey k = Open(key, true, false)) k.SetValue(name, off);
+                    Done.Add("Disabled " + key.Substring(key.LastIndexOf('\\') + 1));
+                }
+                // Deliberately not written to TuneUp.reg: if a disabled service ever
+                // stopped the device booting properly, a cold boot puts it back (and
+                // /boot re-applies it once the device is up).
+            }
+            catch (Exception ex) { Problems.Add(key + ": " + Err(ex)); }
+        }
+
+        // ---------- TuneUp.reg: registry changes RegMerge re-applies at cold boot ----------
+
+        void PersistDword(string key, string name, int value)
+        {
+            PersistLine(key, "\"" + RegEsc(name) + "\"=dword:" + ((uint)value).ToString("x8"));
+        }
+
+        void PersistLine(string key, string line)
+        {
+            string full = key.StartsWith("HKLM") ? "HKEY_LOCAL_MACHINE" + key.Substring(4)
+                        : "HKEY_CURRENT_USER" + key.Substring(4);
+            List<string> sections = new List<string>(), entries = new List<string>();
+            ReadRegFile(sections, entries);
+            string valueName = line.Substring(0, line.IndexOf("\"=") + 2);
+            bool found = false;
+            for (int i = 0; i < sections.Count; i++)
+                if (sections[i] == full && entries[i].StartsWith(valueName))
+                {
+                    if (entries[i] == line) return;
+                    entries[i] = line; found = true;
+                }
+            if (!found)
+            {
+                if (!File.Exists(Tweaks.RegFile)) Record("regfile", Tweaks.RegFile);
+                sections.Add(full); entries.Add(line);
+            }
+            WriteRegFile(sections, entries);
+            RegFileChanged = true;
+        }
+
+        static void ReadRegFile(List<string> sections, List<string> entries)
+        {
+            if (!File.Exists(Tweaks.RegFile)) return;
+            string section = null, l;
+            using (StreamReader r = new StreamReader(Tweaks.RegFile, Encoding.Default))
+                while ((l = r.ReadLine()) != null)
+                {
+                    l = l.Trim();
+                    if (l.StartsWith("[") && l.EndsWith("]")) section = l.Substring(1, l.Length - 2);
+                    else if (l.StartsWith("\"") && section != null) { sections.Add(section); entries.Add(l); }
+                }
+        }
+
+        static void WriteRegFile(List<string> sections, List<string> entries)
+        {
+            using (StreamWriter w = new StreamWriter(Tweaks.RegFile, false, Encoding.Default))
+            {
+                w.WriteLine("REGEDIT4");
+                w.WriteLine("; Written by Tune-up: these settings are put back after every cold boot.");
+                w.WriteLine("; Use Tune-up's Undo to remove them (or delete this file).");
+                List<string> done = new List<string>();
+                foreach (string s in sections)
+                {
+                    if (done.Contains(s)) continue;
+                    done.Add(s);
+                    w.WriteLine();
+                    w.WriteLine("[" + s + "]");
+                    for (int i = 0; i < sections.Count; i++) if (sections[i] == s) w.WriteLine(entries[i]);
+                }
+            }
+        }
+
+        static string RegEsc(string s) { return s.Replace("\\", "\\\\").Replace("\"", "\\\""); }
+
+        // ---------- files ----------
+
+        public void DeleteFile(string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) return;
+                ClearAttributes(path);
+                File.Delete(path);
+                Done.Add("Deleted " + path);
+            }
+            catch (Exception ex) { Problems.Add(path + ": " + Err(ex)); }
+        }
+
+        public void DeleteMatching(string dir, string pattern)
+        {
+            try
+            {
+                if (!Directory.Exists(dir)) return;
+                foreach (string f in Directory.GetFiles(dir, pattern)) DeleteFile(f);
+            }
+            catch (Exception ex) { Problems.Add(dir + "\\" + pattern + ": " + Err(ex)); }
+        }
+
+        public void DeleteFolder(string path)
+        {
+            try
+            {
+                if (!Directory.Exists(path)) return;
+                foreach (string f in Directory.GetFiles(path)) ClearAttributes(f);
+                Directory.Delete(path, true);
+                Done.Add("Deleted " + path);
+            }
+            catch (Exception ex) { Problems.Add(path + ": " + Err(ex)); }
+        }
+
+        /// <summary>Move a file into the backup folder (undo moves it back).</summary>
+        public void HideFile(string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) return;
+                Directory.CreateDirectory(Tweaks.BackupDir);
+                string dest = Tweaks.BackupDir + "\\" + Path.GetFileName(path);
+                for (int n = 2; File.Exists(dest); n++)
+                    dest = Tweaks.BackupDir + "\\" + Path.GetFileNameWithoutExtension(path) + " (" + n + ")" + Path.GetExtension(path);
+                File.Copy(path, dest);
+                try { File.Delete(path); }
+                catch (Exception) { File.Delete(dest); throw; }
+                Record("moved", path, dest);
+                Done.Add("Hid " + Path.GetFileName(path));
+            }
+            catch (Exception ex) { Problems.Add(path + ": " + Err(ex)); }
+        }
+
+        public void Rename(string from, string to)
+        {
+            try
+            {
+                bool isDir = Directory.Exists(from);
+                if (!isDir && !File.Exists(from)) return;
+                if (Directory.Exists(to) || File.Exists(to)) { Problems.Add(to + " already exists; left " + from + " alone"); return; }
+                if (isDir) Directory.Move(from, to); else File.Move(from, to);
+                Record("renamed", from, to);
+                Done.Add("Renamed " + from + " to " + Path.GetFileName(to));
+            }
+            catch (Exception ex) { Problems.Add(from + ": " + Err(ex)); }
+        }
+
+        /// <summary>Write a small text file (e.g. a Startup shortcut); undo deletes it.</summary>
+        public void CreateFile(string path, string content)
+        {
+            try
+            {
+                if (File.Exists(path))
+                {
+                    string cur;
+                    using (StreamReader r = new StreamReader(path, Encoding.Default)) cur = r.ReadToEnd();
+                    if (cur == content) return;
+                }
+                else Record("created", path);
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                using (StreamWriter w = new StreamWriter(path, false, Encoding.Default)) w.Write(content);
+            }
+            catch (Exception ex) { Problems.Add(path + ": " + Err(ex)); }
+        }
+
+        public void Uninstall(string app)
+        {
+            try
+            {
+                using (RegistryKey k = Open(@"HKLM\Security\AppInstall\" + app, false, false))
+                    if (k == null) return;
+                using (Process p = Process.Start(new ProcessStartInfo(@"\Windows\unload.exe", "\"" + app + "\"")))
+                    if (p != null) p.WaitForExit(120000);
+                using (RegistryKey k = Open(@"HKLM\Security\AppInstall\" + app, false, false))
+                {
+                    if (k != null) Problems.Add(app + " is still installed; remove it in Settings > System > Remove Programs");
+                    else Done.Add("Uninstalled " + app);
+                }
+            }
+            catch (Exception ex) { Problems.Add(app + ": " + Err(ex)); }
+        }
+
+        // ---------- undo ----------
+
+        /// <summary>Reverse every recorded change, newest first.</summary>
+        public void UndoAll()
+        {
+            for (int i = lines.Count - 1; i >= 0; i--)
+            {
+                string[] f = lines[i].Split('\t');
+                for (int k = 0; k < f.Length; k++) f[k] = Unesc(f[k]);
+                try
+                {
+                    switch (f[0])
+                    {
+                        case "regval":
+                            if (f[3] == "absent")
+                            {
+                                using (RegistryKey k = Open(f[1], true, false))
+                                    if (k != null) k.DeleteValue(f[2], false);
+                            }
+                            else
+                                using (RegistryKey k = Open(f[1], true, true)) k.SetValue(f[2], Parse(f[3], f[4]));
+                            Done.Add("Restored " + f[1] + "\\" + f[2]);
+                            break;
+                        case "regset":
+                            using (RegistryKey k = Open(f[1], true, true)) k.SetValue(f[2], Parse(f[3], f[4]));
+                            break;
+                        case "regkey":
+                            using (RegistryKey k = Open(f[1], true, true)) { }
+                            Done.Add("Restored key " + f[1]);
+                            break;
+                        case "moved":
+                            if (!File.Exists(f[1]) && File.Exists(f[2])) File.Move(f[2], f[1]);
+                            Done.Add("Restored " + Path.GetFileName(f[1]));
+                            break;
+                        case "renamed":
+                            if (Directory.Exists(f[2])) Directory.Move(f[2], f[1]);
+                            else if (File.Exists(f[2])) File.Move(f[2], f[1]);
+                            Done.Add("Renamed " + Path.GetFileName(f[2]) + " back to " + Path.GetFileName(f[1]));
+                            break;
+                        case "created":
+                            if (File.Exists(f[1])) File.Delete(f[1]);
+                            break;
+                        case "regfile":
+                            if (File.Exists(f[1])) File.Delete(f[1]);
+                            Done.Add("Removed " + f[1]);
+                            break;
+                    }
+                    lines.RemoveAt(i);
+                }
+                catch (Exception ex) { Problems.Add("Undo " + f[0] + " " + f[1] + ": " + Err(ex)); }
+            }
+            Save();
+        }
+
+        // ---------- helpers ----------
+
+        static string Err(Exception ex)
+        {
+            string m = ex.Message;
+            return m == null || m.Length == 0 ? ex.GetType().Name : ex.GetType().Name + ": " + m;
+        }
+
+        static string Esc(string t)
+        {
+            return t.Replace("%", "%25").Replace("\t", "%09").Replace("\r", "%0D").Replace("\n", "%0A");
+        }
+
+        static string Unesc(string t)
+        {
+            return t.Replace("%0A", "\n").Replace("%0D", "\r").Replace("%09", "\t").Replace("%25", "%");
+        }
+    }
+}
