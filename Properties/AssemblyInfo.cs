@@ -13,4 +13,4 @@ using System.Runtime.InteropServices;
 [assembly: Guid("a5f91ba3-bc3c-4cb7-8a69-627ea6126598")]
 
 // release.bat publishes this version: bump it, rebuild Release, then run release.bat.
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion("2.0.0.0")]

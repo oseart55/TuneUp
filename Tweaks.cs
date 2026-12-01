@@ -32,18 +32,17 @@ namespace TuneUp
         public const string RegFile = @"\Application\TuneUp.reg";   // re-applied by RegMerge at every cold boot
         const string StartMenu = @"\Windows\Start Menu\Programs";
 
-        public static List<Tweak> All()
+        public static List<Tweak> Cleanup()
         {
             List<Tweak> t = new List<Tweak>();
 
-            t.Add(new Tweak("cetls", "CeTls: stop logging, remove debug leftovers",
-                "Turns off CeTls's log (one line per HTTPS connection) and deletes the debugging tools' " +
-                "files: the ROM dumps and logs in \\Application\\CeTls, the TlsProbe, RootTest and SchShadow " +
-                "folders, and their logs on the storage card. The files are debug output and are deleted, " +
-                "not backed up. Reinstalling or updating CeTls turns its log back on.",
+            t.Add(new Tweak("cetls", "CeTls debug leftovers",
+                "Deletes the debugging tools' files: the ROM dumps and logs in \\Application\\CeTls, the " +
+                "TlsProbe, RootTest and SchShadow folders, and their logs on the storage card, and removes " +
+                "the Shadow and Spy settings. The files are debug output and are deleted, not backed up. " +
+                "(CeTls's own log is a switch on the Network tab.)",
                 false, delegate(Journal j)
                 {
-                    j.DeleteValue(@"HKLM\Software\CeTls", "Log");
                     j.DeleteKey(@"HKLM\Software\CeTls\Shadow");
                     j.DeleteKey(@"HKLM\Software\CeTls\Spy");
                     j.DeleteMatching(@"\Application\CeTls", "CeTls-*-0.bin");
@@ -98,22 +97,6 @@ namespace TuneUp
                     j.HideFile(StartMenu + @"\Rapid Deployment Client.lnk");
                 }));
 
-            t.Add(new Tweak("tcp", "Network: 64 KB TCP window",
-                "Raises TcpWindowSize from 32 KB to 64 KB, so downloads from distant servers (App Store, " +
-                "GitHub, Pango) can go up to about twice as fast.",
-                true, delegate(Journal j)
-                {
-                    j.SetDword(@"HKLM\Comm\Tcpip\Parms", "TcpWindowSize", 65535, true);
-                }));
-
-            t.Add(new Tweak("ie", "Internet Explorer: mobile view",
-                "Internet Explorer currently says it's desktop IE 6, so sites send heavy desktop pages or " +
-                "refuse it. Mobile view gets lighter pages. Takes effect the next time IE starts.",
-                false, delegate(Journal j)
-                {
-                    j.SetDword(@"HKCU\Software\Microsoft\Internet Explorer\Main", "User Agent", 0, true);
-                }));
-
             t.Add(new Tweak("tidy", "Tidy up",
                 "Hides the old Book Scout shortcut (BookScanner) if its program is gone, and deletes " +
                 "ClockSync's old log.",
@@ -164,8 +147,16 @@ namespace TuneUp
         [DllImport("coredll.dll")]
         static extern int RegFlushKey(IntPtr key);
 
-        [DllImport("coredll.dll")]
-        static extern bool SetFileAttributes(string path, uint attributes);
+        [DllImport("coredll.dll", EntryPoint = "SetFileAttributesW")]
+        static extern bool SetFileAttributesW(string path, uint attributes);
+        [DllImport("coredll.dll", EntryPoint = "SetFileAttributes")]
+        static extern bool SetFileAttributesPlain(string path, uint attributes);
+
+        static bool SetFileAttributes(string path, uint attributes)
+        {
+            try { return SetFileAttributesW(path, attributes); }
+            catch (MissingMethodException) { return SetFileAttributesPlain(path, attributes); }
+        }
 
         // The Compact Framework has no File.SetAttributes: clear read-only etc. so Delete works.
         static void ClearAttributes(string path)
@@ -282,6 +273,19 @@ namespace TuneUp
             catch (Exception ex) { Problems.Add(key + "\\" + name + ": " + Err(ex)); }
         }
 
+        public void SetString(string key, string name, string value)
+        {
+            try
+            {
+                using (RegistryKey k = Open(key, false, false))
+                    if (k != null && value.Equals(k.GetValue(name))) return;
+                RecordValue(key, name);
+                using (RegistryKey k = Open(key, true, true)) k.SetValue(name, value);
+                Done.Add("Set " + key + "\\" + name);
+            }
+            catch (Exception ex) { Problems.Add(key + "\\" + name + ": " + Err(ex)); }
+        }
+
         public void DeleteValue(string key, string name)
         {
             try
@@ -352,7 +356,7 @@ namespace TuneUp
 
         // ---------- TuneUp.reg: registry changes RegMerge re-applies at cold boot ----------
 
-        void PersistDword(string key, string name, int value)
+        public void PersistDword(string key, string name, int value)
         {
             PersistLine(key, "\"" + RegEsc(name) + "\"=dword:" + ((uint)value).ToString("x8"));
         }
@@ -469,6 +473,46 @@ namespace TuneUp
             catch (Exception ex) { Problems.Add(path + ": " + Err(ex)); }
         }
 
+        /// <summary>Put back a file HideFile moved away (newest backup of that name).</summary>
+        public void Unhide(string path)
+        {
+            try
+            {
+                if (File.Exists(path)) return;
+                for (int i = lines.Count - 1; i >= 0; i--)
+                {
+                    string[] f = lines[i].Split('\t');
+                    if (f[0] != "moved" || Unesc(f[1]) != path) continue;
+                    string backup = Unesc(f[2]);
+                    if (!File.Exists(backup)) continue;
+                    File.Move(backup, path);
+                    lines.RemoveAt(i);
+                    Done.Add("Restored " + Path.GetFileName(path));
+                    return;
+                }
+                Problems.Add(Path.GetFileName(path) + ": no backup to restore");
+            }
+            catch (Exception ex) { Problems.Add(path + ": " + Err(ex)); }
+        }
+
+        /// <summary>Run a program and wait; record another to run if this is undone.</summary>
+        public bool Run(string exe, string args, string undoExe, string undoArgs, string what)
+        {
+            try
+            {
+                int code = -1;
+                using (Process p = Process.Start(new ProcessStartInfo(exe, args)))
+                {
+                    if (p != null && p.WaitForExit(120000)) code = p.ExitCode;
+                }
+                if (code != 0) { Problems.Add(what + ": " + Path.GetFileName(exe) + " exit code " + code); return false; }
+                if (undoExe != null) Record("run", undoExe, undoArgs);
+                Done.Add(what);
+                return true;
+            }
+            catch (Exception ex) { Problems.Add(what + ": " + Err(ex)); return false; }
+        }
+
         public void Rename(string from, string to)
         {
             try
@@ -557,6 +601,11 @@ namespace TuneUp
                             else if (File.Exists(f[2])) File.Move(f[2], f[1]);
                             Done.Add("Renamed " + Path.GetFileName(f[2]) + " back to " + Path.GetFileName(f[1]));
                             break;
+                        case "run":
+                            using (Process p = Process.Start(new ProcessStartInfo(f[1], f[2])))
+                                if (p != null) p.WaitForExit(120000);
+                            Done.Add("Ran " + Path.GetFileName(f[1]) + " " + f[2]);
+                            break;
                         case "created":
                             if (File.Exists(f[1])) File.Delete(f[1]);
                             break;
@@ -574,7 +623,7 @@ namespace TuneUp
 
         // ---------- helpers ----------
 
-        static string Err(Exception ex)
+        internal static string Err(Exception ex)
         {
             string m = ex.Message;
             return m == null || m.Length == 0 ? ex.GetType().Name : ex.GetType().Name + ": " + m;
