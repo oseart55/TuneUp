@@ -313,6 +313,11 @@ namespace TuneUp
                 sb.Append("\r\nCouldn't do:\r\n");
                 foreach (string p in j.Problems) sb.Append(p).Append("\r\n");
             }
+            if (j.Skipped.Count > 0)
+            {
+                sb.Append("\r\nSkipped (harmless):\r\n");
+                foreach (string p in j.Skipped) sb.Append(p).Append("\r\n");
+            }
             help.Text = sb.ToString();
 
             if (reset && MessageBox.Show("Some changes take effect after a soft reset. Reset now?", Text,

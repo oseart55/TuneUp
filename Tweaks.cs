@@ -142,6 +142,7 @@ namespace TuneUp
         readonly List<string> lines = new List<string>();
         public readonly List<string> Done = new List<string>();      // what this run changed, for the user
         public readonly List<string> Problems = new List<string>();
+        public readonly List<string> Skipped = new List<string>();     // harmless things that can't be done
         public bool RegFileChanged;
 
         [DllImport("coredll.dll")]
@@ -469,9 +470,10 @@ namespace TuneUp
                 catch (UnauthorizedAccessException)
                 {
                     // Part of the OS image (ROM): it can't be removed, but a file
-                    // written with the same name takes its place.
+                    // written with the same name can take its place.
                     File.Delete(dest);
-                    Shadow(path);
+                    if (path.ToLower().IndexOf(@"\startup\") >= 0) Shadow(path);
+                    else HiddenCopy(path);
                     return;
                 }
                 catch (Exception) { File.Delete(dest); throw; }
@@ -500,9 +502,58 @@ namespace TuneUp
         public void Shadow(string path)
         {
             if (IsShadow(path)) return;
-            using (StreamWriter w = new StreamWriter(path, false, Encoding.Default)) w.Write(NoOpLink);
+            try
+            {
+                ClearAttributes(path);
+                using (StreamWriter w = new StreamWriter(path, false, Encoding.Default)) w.Write(NoOpLink);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                Problems.Add(Path.GetFileName(path) + " is built into the OS and Windows won't let it be replaced, " +
+                             "so it still runs at startup");
+                return;
+            }
             Record("shadowed", path);
             Done.Add("Switched off " + Path.GetFileName(path) + " (built into the OS, so replaced by a do-nothing shortcut)");
+        }
+
+        const uint FILE_ATTRIBUTE_HIDDEN = 0x2, FILE_ATTRIBUTE_INROM = 0x40;
+
+        [DllImport("coredll.dll", EntryPoint = "GetFileAttributesW")]
+        static extern uint GetFileAttributesW(string path);
+        [DllImport("coredll.dll", EntryPoint = "GetFileAttributes")]
+        static extern uint GetFileAttributesPlain(string path);
+
+        static uint GetAttributes(string path)
+        {
+            try { return GetFileAttributesW(path); }
+            catch (MissingMethodException) { return GetFileAttributesPlain(path); }
+        }
+
+        /// <summary>
+        /// Hide a built-in (ROM) Start menu shortcut: write a copy over it with the
+        /// hidden attribute, which the Start menu doesn't show. Undo deletes the copy.
+        /// </summary>
+        void HiddenCopy(string path)
+        {
+            try
+            {
+                byte[] content;
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read))
+                {
+                    content = new byte[fs.Length];
+                    fs.Read(content, 0, content.Length);
+                }
+                ClearAttributes(path);
+                using (FileStream fs = new FileStream(path, FileMode.Create, FileAccess.Write)) fs.Write(content, 0, content.Length);
+                SetFileAttributes(path, FILE_ATTRIBUTE_HIDDEN);
+                Record("hiddencopy", path);
+                Done.Add("Hid " + Path.GetFileName(path));
+            }
+            catch (UnauthorizedAccessException)
+            {
+                Skipped.Add(Path.GetFileName(path) + " (built into the OS; Windows won't let it be hidden)");
+            }
         }
 
         /// <summary>Put back a file HideFile moved away (newest backup of that name), or remove a shadow.</summary>
@@ -599,14 +650,23 @@ namespace TuneUp
             catch (Exception ex) { Problems.Add(path + ": " + Err(ex)); }
         }
 
+        [DllImport("aygshell.dll", CharSet = CharSet.Unicode)]
+        static extern int DMProcessConfigXML(string configXml, uint flags, out IntPtr result);
+
         public void Uninstall(string app)
         {
             try
             {
                 using (RegistryKey k = Open(@"HKLM\Security\AppInstall\" + app, false, false))
                     if (k == null) return;
-                using (Process p = Process.Start(new ProcessStartInfo(@"\Windows\unload.exe", "\"" + app + "\"")))
-                    if (p != null) p.WaitForExit(120000);
+                // Windows Mobile uninstalls through the configuration manager (the
+                // UnInstall CSP), as Settings > Remove Programs does.
+                string xml = "<wap-provisioningdoc><characteristic type=\"UnInstall\">" +
+                             "<characteristic type=\"" + app.Replace("&", "&amp;").Replace("\"", "&quot;").Replace("<", "&lt;").Replace(">", "&gt;") + "\">" +
+                             "<parm name=\"uninstall\" value=\"1\"/></characteristic></characteristic></wap-provisioningdoc>";
+                IntPtr result;
+                int hr = DMProcessConfigXML(xml, 1 /* CFGFLAG_PROCESS */, out result);
+                if (hr != 0) { Problems.Add(app + ": uninstall failed (0x" + hr.ToString("x8") + "); remove it in Settings > System > Remove Programs"); return; }
                 using (RegistryKey k = Open(@"HKLM\Security\AppInstall\" + app, false, false))
                 {
                     if (k != null) Problems.Add(app + " is still installed; remove it in Settings > System > Remove Programs");
@@ -654,6 +714,17 @@ namespace TuneUp
                             if (Directory.Exists(f[2])) Directory.Move(f[2], f[1]);
                             else if (File.Exists(f[2])) File.Move(f[2], f[1]);
                             Done.Add("Renamed " + Path.GetFileName(f[2]) + " back to " + Path.GetFileName(f[1]));
+                            break;
+                        case "hiddencopy":
+                            {
+                                uint a = GetAttributes(f[1]);
+                                if (a != 0xFFFFFFFF && (a & FILE_ATTRIBUTE_INROM) == 0)
+                                {
+                                    ClearAttributes(f[1]);
+                                    File.Delete(f[1]);     // the built-in original shows again
+                                }
+                                Done.Add("Restored " + Path.GetFileName(f[1]));
+                            }
                             break;
                         case "shadowed":
                             if (IsShadow(f[1])) File.Delete(f[1]);
