@@ -705,9 +705,9 @@ namespace TuneUp
     /// <summary>The Microsoft Bluetooth stack's radio mode (what Wireless Manager switches).</summary>
     public static class Bluetooth
     {
-        [DllImport("btdrt.dll")]
+        [DllImport("bthutil.dll")]
         static extern int BthGetMode(out int mode);
-        [DllImport("btdrt.dll")]
+        [DllImport("bthutil.dll")]
         static extern int BthSetMode(int mode);
 
         /// <summary>0 off, 1 connectable, 2 discoverable.</summary>
