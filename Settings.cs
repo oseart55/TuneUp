@@ -74,11 +74,18 @@ namespace TuneUp
     public class StartupSetting : Setting
     {
         public string Link;
-        public override int Read() { return File.Exists(Link) ? 1 : 0; }
+        public override int Read() { return File.Exists(Link) && !Journal.IsShadow(Link) ? 1 : 0; }
         public override void Write(Journal j, int value)
         {
             if (value == 0) j.HideFile(Link); else j.Unhide(Link);
         }
+    }
+
+    /// <summary>The Bluetooth radio, switched the way Wireless Manager does it.</summary>
+    public class BluetoothSetting : Setting
+    {
+        public override int Read() { return Bluetooth.GetMode() != 0 ? 1 : 0; }
+        public override void Write(Journal j, int value) { j.SetBluetooth(value); }
     }
 
     /// <summary>CeTls installed (a RAM schannel.dll in \Windows) or not; CeTls.exe does the work.</summary>
@@ -176,9 +183,12 @@ namespace TuneUp
             s.Add(Startup("datawedge", "DataWedge",
                 "Types scans into whatever app is open. Book Scout reads the scanner itself, so it's only " +
                 "needed for scanning into other apps (like Internet Explorer).", "DataWedge.lnk"));
-            s.Add(Startup("bluetooth", "Bluetooth",
-                "Starts the Bluetooth stack at boot. Turn off unless you use a Bluetooth printer, " +
-                "keyboard or scanner.", "btstackstart.lnk"));
+            BluetoothSetting bt = new BluetoothSetting();
+            Set(bt, "bluetooth", "Startup", "Bluetooth",
+                "The Bluetooth radio, switched the same way as Wireless Manager; the device remembers it " +
+                "across resets. Turn off unless you use a Bluetooth printer, keyboard or scanner.",
+                SettingKind.Toggle, null, new int[] { 0, 1 }, 1, false);
+            s.Add(bt);
             s.Add(Startup("outlook", "Pocket Outlook",
                 "Email and calendar sync. Not needed unless you use email or calendar on the device.", "poutlook.lnk"));
 

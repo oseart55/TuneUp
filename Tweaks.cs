@@ -466,6 +466,14 @@ namespace TuneUp
                     dest = Tweaks.BackupDir + "\\" + Path.GetFileNameWithoutExtension(path) + " (" + n + ")" + Path.GetExtension(path);
                 File.Copy(path, dest);
                 try { File.Delete(path); }
+                catch (UnauthorizedAccessException)
+                {
+                    // Part of the OS image (ROM): it can't be removed, but a file
+                    // written with the same name takes its place.
+                    File.Delete(dest);
+                    Shadow(path);
+                    return;
+                }
                 catch (Exception) { File.Delete(dest); throw; }
                 Record("moved", path, dest);
                 Done.Add("Hid " + Path.GetFileName(path));
@@ -473,11 +481,43 @@ namespace TuneUp
             catch (Exception ex) { Problems.Add(path + ": " + Err(ex)); }
         }
 
-        /// <summary>Put back a file HideFile moved away (newest backup of that name).</summary>
+        /// <summary>A Startup shortcut that runs Tune-up with /none, which exits at once.</summary>
+        public const string NoOpLink = "38#\"\\Application\\TuneUp\\TuneUp.exe\" /none";
+
+        /// <summary>True if this file is one of Tune-up's do-nothing shortcuts.</summary>
+        public static bool IsShadow(string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) return false;
+                using (StreamReader r = new StreamReader(path, Encoding.Default))
+                    return r.ReadToEnd().IndexOf("TuneUp.exe\" /none") >= 0;
+            }
+            catch (Exception) { return false; }
+        }
+
+        /// <summary>Write a do-nothing shortcut over a built-in (ROM) one; undo deletes it and the original returns.</summary>
+        public void Shadow(string path)
+        {
+            if (IsShadow(path)) return;
+            using (StreamWriter w = new StreamWriter(path, false, Encoding.Default)) w.Write(NoOpLink);
+            Record("shadowed", path);
+            Done.Add("Switched off " + Path.GetFileName(path) + " (built into the OS, so replaced by a do-nothing shortcut)");
+        }
+
+        /// <summary>Put back a file HideFile moved away (newest backup of that name), or remove a shadow.</summary>
         public void Unhide(string path)
         {
             try
             {
+                if (IsShadow(path))
+                {
+                    File.Delete(path);      // the built-in original shows through again
+                    for (int i = lines.Count - 1; i >= 0; i--)
+                        if (lines[i].Split('\t')[0] == "shadowed" && Unesc(lines[i].Split('\t')[1]) == path) { lines.RemoveAt(i); break; }
+                    Done.Add("Restored " + Path.GetFileName(path));
+                    return;
+                }
                 if (File.Exists(path)) return;
                 for (int i = lines.Count - 1; i >= 0; i--)
                 {
@@ -511,6 +551,20 @@ namespace TuneUp
                 return true;
             }
             catch (Exception ex) { Problems.Add(what + ": " + Err(ex)); return false; }
+        }
+
+        /// <summary>Switch the Bluetooth radio (0 off, 1 on); undo puts the old mode back.</summary>
+        public void SetBluetooth(int mode)
+        {
+            try
+            {
+                int now = Bluetooth.GetMode();
+                if ((now != 0) == (mode != 0)) return;
+                Bluetooth.SetMode(mode);
+                Record("bth", now.ToString());
+                Done.Add("Bluetooth " + (mode != 0 ? "on" : "off"));
+            }
+            catch (Exception ex) { Problems.Add("Bluetooth: " + Err(ex)); }
         }
 
         public void Rename(string from, string to)
@@ -601,6 +655,14 @@ namespace TuneUp
                             else if (File.Exists(f[2])) File.Move(f[2], f[1]);
                             Done.Add("Renamed " + Path.GetFileName(f[2]) + " back to " + Path.GetFileName(f[1]));
                             break;
+                        case "shadowed":
+                            if (IsShadow(f[1])) File.Delete(f[1]);
+                            Done.Add("Restored " + Path.GetFileName(f[1]));
+                            break;
+                        case "bth":
+                            Bluetooth.SetMode(int.Parse(f[1]));
+                            Done.Add("Bluetooth back to how it was");
+                            break;
                         case "run":
                             using (Process p = Process.Start(new ProcessStartInfo(f[1], f[2])))
                                 if (p != null) p.WaitForExit(120000);
@@ -637,6 +699,30 @@ namespace TuneUp
         static string Unesc(string t)
         {
             return t.Replace("%0A", "\n").Replace("%0D", "\r").Replace("%09", "\t").Replace("%25", "%");
+        }
+    }
+
+    /// <summary>The Microsoft Bluetooth stack's radio mode (what Wireless Manager switches).</summary>
+    public static class Bluetooth
+    {
+        [DllImport("btdrt.dll")]
+        static extern int BthGetMode(out int mode);
+        [DllImport("btdrt.dll")]
+        static extern int BthSetMode(int mode);
+
+        /// <summary>0 off, 1 connectable, 2 discoverable.</summary>
+        public static int GetMode()
+        {
+            int mode;
+            int r = BthGetMode(out mode);
+            if (r != 0) throw new InvalidOperationException("BthGetMode failed (" + r + ")");
+            return mode;
+        }
+
+        public static void SetMode(int mode)
+        {
+            int r = BthSetMode(mode);
+            if (r != 0) throw new InvalidOperationException("BthSetMode failed (" + r + ")");
         }
     }
 }

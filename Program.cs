@@ -4,6 +4,7 @@
 //   TuneUp.exe          the app
 //   TuneUp.exe /boot    re-apply your choices quietly (run from StartUp, so they
 //                       come back after a cold boot), then exit
+//   TuneUp.exe /none    do nothing (what a switched-off built-in Startup shortcut runs)
 //
 // Everything it changes is recorded in \Application\TuneUpData\undo.txt first,
 // and Undo all reverses it.
@@ -23,6 +24,7 @@ namespace TuneUp
         [MTAThread]
         static void Main(string[] args)
         {
+            if (args.Length > 0 && args[0].ToLower() == "/none") return;   // a switched-off Startup shortcut
             if (args.Length > 0 && args[0].ToLower() == "/boot")
             {
                 try { MainForm.ApplySaved(); } catch (Exception) { }
