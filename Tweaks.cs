@@ -466,17 +466,19 @@ namespace TuneUp
                 for (int n = 2; File.Exists(dest); n++)
                     dest = Tweaks.BackupDir + "\\" + Path.GetFileNameWithoutExtension(path) + " (" + n + ")" + Path.GetExtension(path);
                 File.Copy(path, dest);
+                uint attrs = GetAttributes(path);
+                ClearAttributes(path);      // shortcuts are often read-only, which blocks Delete
                 try { File.Delete(path); }
-                catch (UnauthorizedAccessException)
+                catch (Exception)
                 {
-                    // Part of the OS image (ROM): it can't be removed, but a file
-                    // written with the same name can take its place.
+                    // Still refused, so it's part of the OS image (ROM): it can't be
+                    // removed, but a file written with the same name can take its place.
+                    if (attrs != 0xFFFFFFFF) SetFileAttributes(path, attrs & ~FILE_ATTRIBUTE_INROM);
                     File.Delete(dest);
                     if (path.ToLower().IndexOf(@"\startup\") >= 0) Shadow(path);
                     else HiddenCopy(path);
                     return;
                 }
-                catch (Exception) { File.Delete(dest); throw; }
                 Record("moved", path, dest);
                 Done.Add("Hid " + Path.GetFileName(path));
             }
@@ -550,9 +552,10 @@ namespace TuneUp
                 Record("hiddencopy", path);
                 Done.Add("Hid " + Path.GetFileName(path));
             }
-            catch (UnauthorizedAccessException)
+            catch (Exception ex)
             {
-                Skipped.Add(Path.GetFileName(path) + " (built into the OS; Windows won't let it be hidden)");
+                Skipped.Add(Path.GetFileName(path) + " (built into the OS; Windows won't let it be hidden: " +
+                            ex.GetType().Name + ")");
             }
         }
 

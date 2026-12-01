@@ -58,7 +58,8 @@ namespace TuneUp
 
         public MainForm()
         {
-            Text = "Tune-up";
+            Version v = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
+            Text = "Tune-up " + v.Major + "." + v.Minor + "." + v.Build;
             MinimizeBox = false;
             using (Graphics g = CreateGraphics()) k = g.DpiY / 96f;
 
